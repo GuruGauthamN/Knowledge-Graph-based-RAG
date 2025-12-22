@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>GraphRAG Assistant</title>
+  <style>
+    body {
+      background-color: #121212;
+      color: #e0e0e0;
+      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+
+    .page-wrapper {
+      display: flex;
+      gap: 24px;
+      width: 90%;
+      max-width: 1200px;
+    }
+
+    .info-panel {
+      flex: 0 0 30%;
+      background-color: #1b1b1b;
+      border-radius: 14px;
+      padding: 18px;
+      line-height: 1.4;
+      box-shadow: 0 0 18px rgba(0, 0, 0, 0.45);
+      font-size: 14px;
+    }
+
+    .info-panel h2 {
+      color: #4da6ff;
+      font-size: 16px;
+      margin-top: 0;
+    }
+
+    .info-panel p {
+      margin-bottom: 10px;
+    }
+
+    .chat-container {
+      flex: 1;
+      background-color: #1e1e1e;
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 0 18px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      height: 88vh;
+    }
+
+    h1 {
+      text-align: center;
+      color: #4da6ff;
+      margin-bottom: 16px;
+      font-size: 22px;
+      font-weight: 600;
+    }
+
+    .chat-box {
+      background-color: #181818;
+      border: 1px solid #333;
+      border-radius: 8px;
+      padding: 10px;
+      flex-grow: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      scroll-behavior: smooth;
+    }
+
+    .message {
+      margin: 6px 0;
+      max-width: 70%;
+      padding: 0px 14px;
+      border-radius: 12px;
+      word-wrap: break-word;
+      white-space: pre-wrap;
+      opacity: 0;
+      transform: translateY(8px);
+      animation: fadeIn 0.35s ease-out forwards;
+      position: relative;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+      font-size: 15px;
+      line-height: 1.25;
+    }
+
+    .assistant {
+      align-self: flex-start;
+      background-color: #2b2b2b;
+      color: #ffffff;
+    }
+
+    .user {
+      align-self: flex-end;
+      background-color: #0078ff;
+      color: #ffffff;
+    }
+
+    .message strong {
+      display: block;
+      color: #4da6ff;
+      font-weight: 600;
+      margin-bottom: 3px;
+    }
+
+    .timestamp {
+      display: block;
+      font-size: 10px;
+      color: #999;
+      margin-top: 4px;
+      text-align: right;
+      opacity: 0.85;
+    }
+
+    .user .timestamp {
+      text-align: left;
+      color: #aaa;
+    }
+
+    .input-container {
+      display: flex;
+      margin-top: 10px;
+    }
+
+    input[type="text"] {
+      flex: 1;
+      padding: 10px;
+      border: none;
+      border-radius: 6px 0 0 6px;
+      background-color: #2b2b2b;
+      color: #fff;
+      outline: none;
+      font-size: 14px;
+    }
+
+    button {
+      background-color: #4da6ff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 0 6px 6px 0;
+      color: #fff;
+      cursor: pointer;
+      font-size: 14px;
+      transition: background-color 0.3s;
+    }
+
+    button:hover {
+      background-color: #0078ff;
+    }
+
+    .loading {
+      display: none;
+      align-self: center;
+      color: #aaa;
+      margin-top: 6px;
+      font-size: 13px;
+    }
+
+    .spinner {
+      border: 2px solid #333;
+      border-top: 2px solid #4da6ff;
+      border-radius: 50%;
+      width: 14px;
+      height: 14px;
+      animation: spin 1s linear infinite;
+      display: inline-block;
+      margin-right: 6px;
+    }
+
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes fadeIn {
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .engine-overlay {
+      position: fixed;
+      inset: 0;
+      background-color: rgba(0, 0, 0, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 12px;
+      color: #fff;
+      font-size: 18px;
+      z-index: 999;
+      text-align: center;
+    }
+
+    .engine-overlay.hidden {
+      display: none;
+    }
+
+    .engine-overlay .spinner {
+      width: 24px;
+      height: 24px;
+      border-width: 3px;
+    }
+
+    .mode-picker {
+      background: #181818;
+      border: 1px solid #333;
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 12px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.35);
+    }
+
+    .mode-label {
+      font-weight: 600;
+      margin-bottom: 8px;
+      color: #e0e0e0;
+    }
+
+    .mode-buttons {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+
+    .mode-btn {
+      background: #2b2b2b;
+      border: 1px solid #4da6ff;
+      color: #fff;
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: background 0.2s, transform 0.1s;
+      font-size: 13px;
+    }
+
+    .mode-btn:hover {
+      background: #0078ff;
+      transform: translateY(-1px);
+    }
+
+    .mode-btn.active {
+      background: #0078ff;
+      box-shadow: 0 0 0 2px rgba(77,166,255,0.35);
+    }
+
+    .mode-hint {
+      color: #aaa;
+      font-size: 12px;
+    }
+
+  </style>
+</head>
+<body>
+  <div id="engine-overlay" class="engine-overlay">
+    <span class="spinner"></span>
+    <div id="engine-status-text">Fetching data...</div>
+    <div style="font-size: 14px; color: #ccc;">Preparing embeddings locally.</div>
+  </div>
+  <div class="page-wrapper">
+    <div class="info-panel">
+      <h2>Development Preview</h2>
+      <p>This build is trained exclusively on the JEDEC HBM3 JESD238A, JESD301-4A and JESD270-4 specifications.</p>
+      <p>Upcoming releases will let you upload additional documents so GraphRAG can reason across your own standards and notes.</p>
+      <p>Feedback is welcome while we expand the corpus and polish the workflow.</p>
+    </div>
+    <div class="chat-container">
+      <h1>GraphRAG Assistant</h1>
+      <div id="mode-picker" class="mode-picker">
+        <div class="mode-label">Choose mode to start:</div>
+        <div class="mode-buttons">
+          <button class="mode-btn" data-mode="retrieval">Retrieval only</button>
+          <button class="mode-btn" data-mode="hybrid">Hybrid (may add own knowledge)</button>
+        </div>
+        <div class="mode-hint">Retrieval: answers strictly from provided context. Hybrid: can add minimal extra knowledge if context is thin.</div>
+      </div>
+      <div id="chat-box" class="chat-box">
+        <div class="message assistant">
+          <strong>Assistant:</strong>
+    Chat ready. Type your question below.
+          <span class="timestamp" id="init-time"></span>
+        </div>
+      </div>
+      <div class="loading" id="loading"><span class="spinner"></span>Processing...</div>
+      <div class="input-container">
+        <input type="text" id="user-input" placeholder="Type your question here..." onkeydown="if(event.key === 'Enter') sendMessage()" disabled />
+        <button id="send-btn" onclick="sendMessage()" disabled>Send</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let engineReady = false;
+    let selectedMode = null;
+
+    function getCurrentTime() {
+      const now = new Date();
+      return now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
+    window.addEventListener("beforeunload", () => {
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon("/shutdown");
+      } else {
+        fetch("/shutdown", { method: "POST", keepalive: true });
+      }
+    });
+
+    const initTimeEl = document.getElementById("init-time");
+    if (initTimeEl) {
+      initTimeEl.innerText = getCurrentTime();
+    }
+
+    async function pollEngineStatus() {
+      const overlay = document.getElementById("engine-overlay");
+      const statusText = document.getElementById("engine-status-text");
+      const input = document.getElementById("user-input");
+      const sendBtn = document.getElementById("send-btn");
+
+      try {
+        const resp = await fetch("/status");
+        const data = await resp.json();
+        if (data.ready) {
+          engineReady = true;
+          overlay.classList.add("hidden");
+          if (selectedMode) {
+            input.disabled = false;
+            sendBtn.disabled = false;
+            input.focus();
+          }
+          return;
+        }
+        if (data.error) {
+          statusText.textContent = `Error: ${data.error}`;
+        } else {
+          statusText.textContent = "Fetching data...";
+        }
+      } catch (err) {
+        statusText.textContent = "Connecting...";
+      }
+
+      setTimeout(pollEngineStatus, 1500);
+    }
+
+    window.addEventListener("load", pollEngineStatus);
+
+    function initModePicker() {
+      const modePicker = document.getElementById("mode-picker");
+      const buttons = modePicker.querySelectorAll(".mode-btn");
+      const input = document.getElementById("user-input");
+      const sendBtn = document.getElementById("send-btn");
+
+      buttons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          buttons.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          selectedMode = btn.dataset.mode;
+          modePicker.style.display = "none";
+          if (engineReady) {
+            input.disabled = false;
+            sendBtn.disabled = false;
+            input.focus();
+          }
+        });
+      });
+    }
+
+    document.addEventListener("DOMContentLoaded", initModePicker);
+
+    async function sendMessage() {
+      const input = document.getElementById("user-input");
+      const chatBox = document.getElementById("chat-box");
+      const loading = document.getElementById("loading");
+      const sendBtn = document.getElementById("send-btn");
+      if (!engineReady || !selectedMode) {
+        return;
+      }
+
+      const userMessage = input.value.trim();
+      if (!userMessage) return;
+
+      const userBubble = document.createElement("div");
+      userBubble.classList.add("message", "user");
+      userBubble.innerHTML = `\n${userMessage}<span class="timestamp">${getCurrentTime()}</span>`;
+      chatBox.appendChild(userBubble);
+      chatBox.scrollTop = chatBox.scrollHeight;
+
+      input.value = "";
+      input.disabled = true;
+      sendBtn.disabled = true;
+      loading.style.display = "flex";
+
+      const assistantBubble = document.createElement("div");
+      assistantBubble.classList.add("message", "assistant");
+      chatBox.appendChild(assistantBubble);
+      chatBox.scrollTop = chatBox.scrollHeight;
+
+      const timestamp = getCurrentTime();
+      let streamedAnswer = "";
+      const renderAnswer = (text) => {
+        assistantBubble.innerHTML = `<strong>Assistant:</strong>\n${text}<span class="timestamp">${timestamp}</span>`;
+      };
+      renderAnswer("");
+
+      try {
+        const response = await fetch("/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: userMessage, mode: selectedMode }),
+        });
+        const data = await response.json();
+        streamedAnswer = data.answer || "";
+      } catch (error) {
+        streamedAnswer = `Error: ${error.message || error}`;
+      } finally {
+        loading.style.display = "none";
+        input.disabled = false;
+        sendBtn.disabled = false;
+        input.focus();
+      }
+
+      let finalAnswer = streamedAnswer.trim();
+      if (!finalAnswer) {
+        finalAnswer = "[No response returned]";
+      } else {
+        finalAnswer = finalAnswer.replace(/^\s*\d+\)\s*/gm, "").trim();
+        finalAnswer = finalAnswer.replace(/(References:)/gi, "\n\n$1");
+      }
+      renderAnswer(finalAnswer);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    }
+  </script>
+</body>
+</html>
