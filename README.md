@@ -58,7 +58,7 @@ python kg_creation_enhanced.py `
 ## Retrieval engine details
 - Implemented in `graph_rag_vectorv4.py`.
 - Loads cached embeddings from `embeddings_cache.npz` when available; otherwise fetches chunks from Neo4j and rebuilds cache.
-- Filters candidates by label hints from `GRAPH_TAG_LABELS` env (defaults to `HBM4,HBM3,PMIC`), then ranks via cosine similarity.
+- Filters candidates by label hints from `GRAPH_TAG_LABELS` env, then ranks via cosine similarity.
 
 ## Packaging (optional)
 - `GraphRAG.spec` configures PyInstaller, bundling templates, static assets, `.env`, and openai/neo4j hooks.
