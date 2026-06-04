@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """
+#updated on Date ------2026-02-04 13:33
 kg_creation_enhanced.py
 
 Full GraphRAG KG builder:
@@ -12,19 +13,21 @@ Full GraphRAG KG builder:
  - save backups locally
 
 Usage (PowerShell-friendly):
-python kg_creation_enhanced.py `
-  --pdf "pdf path" `
-  --out "output path" `
-  --neo4j-uri "neo4j instance uri" `
-  --neo4j-user "neo4j id" `
-  --neo4j-pw "neo4j password" `
-  --openai-key "openai api key" `
+python optimized_app/kg_creation_enhanced.py `
+  --pdf "JESD301-4A.pdf" `
+  --out "output/JESD301-4A" `
+  --neo4j-uri "neo4j+s://f699a87e.databases.neo4j.io" `
+  --neo4j-user "neo4j" `
+  --neo4j-pw "<password>" `
+  --openai-key "<api-key>" `
   --embedding-model "text-embedding-3-large" `
-  --llm-model "gpt-5" `
-  --rate 400
+  --llm-model "gpt-5.2" `
+  --doc-id "doc_jesd301-4A" `
+  --doc-title "JESD301-4A" `
+  --complements "config/complements.json"
 
 Requirements:
- pip install pdfplumber pymupdf camelot-py[cv] pytesseract Pillow lxml pandas spacy neo4j openai tqdm
+ pip install -r optimized_app/requirements.txt
  python -m spacy download en_core_web_sm
 """
 import os
@@ -33,6 +36,8 @@ import time
 import uuid
 import json
 import argparse
+import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 
@@ -92,6 +97,19 @@ def chunk_text(text: str, chunk_size_chars: int, overlap_chars: int) -> List[Dic
         chunks.append({"id": cid, "start": start, "end": end, "text": text[start:end]})
         i += step
     return chunks
+
+def normalize_entity(name: str) -> str:
+    return "".join(ch.lower() for ch in name.strip() if ch.isalnum())
+
+def compute_file_hash(path: str, algo: str = "sha256") -> str:
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 # ----------------- Extraction ----------------
 def extract_pdf_assets(pdf_path: str, out_dir: str) -> Dict[str, Any]:
@@ -209,7 +227,7 @@ class OpenAIClient:
             "Paragraph:\n\"\"\"\n" + paragraph.strip() + "\n\"\"\"\n\n"
             "Return the relations as a JSON array. Example:\n"
             '[{"subject":"HBM3","predicate":"has pseudo channel","object":"2 PCs per channel"}]\n'
-            "Do not add extra explanation—only output valid JSON."
+            "Do not add extra explanation-only output valid JSON."
         )
 
         # For GPT-5 we must use max_completion_tokens and avoid temperature param
@@ -255,19 +273,34 @@ def connect_neo4j(uri: str, user: str, pw: str):
 
 def create_indexes(driver):
     with driver.session() as s:
-        # modern Cypher index syntax; id-based indexes on nodes we create
-        s.run("CREATE INDEX IF NOT EXISTS FOR (d:Document) ON (d.id)")
-        s.run("CREATE INDEX IF NOT EXISTS FOR (c:Chunk) ON (c.id)")
-        s.run("CREATE INDEX IF NOT EXISTS FOR (e:Entity) ON (e.name)")
-        s.run("CREATE INDEX IF NOT EXISTS FOR (t:Table) ON (t.id)")
-        s.run("CREATE INDEX IF NOT EXISTS FOR (f:Figure) ON (f.id)")
+        # modern Cypher index/constraint syntax; id-based indexes on nodes we create
+        s.run("CREATE CONSTRAINT IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE")
+        s.run("CREATE CONSTRAINT IF NOT EXISTS FOR (c:Chunk) REQUIRE c.id IS UNIQUE")
+        s.run("CREATE CONSTRAINT IF NOT EXISTS FOR (t:Table) REQUIRE t.id IS UNIQUE")
+        s.run("CREATE CONSTRAINT IF NOT EXISTS FOR (f:Figure) REQUIRE f.id IS UNIQUE")
+        s.run("CREATE INDEX IF NOT EXISTS FOR (e:Entity) ON (e.norm)")
+        s.run("CREATE INDEX IF NOT EXISTS FOR (p:Page) ON (p.doc, p.num)")
 
 def ingest_graph(driver, manifest: Dict[str,Any], chunks: List[Dict[str,Any]],
                  embeddings: Dict[str, List[float]], entities_map: Dict[str,List[Tuple[str,str]]],
-                 relations_map: Dict[str, List[Dict[str,str]]], document_title: str=None):
-    doc_id = f"doc_{uuid.uuid4().hex[:8]}"
+                 relations_map: Dict[str, List[Dict[str,str]]], document_title: str=None,
+                 document_id: str=None, document_hash: str=None, document_source: str=None,
+                 complements: Dict[str, List[str]] = None, infer_complements: bool = True):
+    doc_id = document_id or f"doc_{uuid.uuid4().hex[:8]}"
+    doc_hash = document_hash
+    doc_source = document_source or manifest.get("source")
+    created_at = utc_now_iso()
     with driver.session() as s:
-        s.run("MERGE (d:Document {id:$id}) SET d.title=$title, d.num_pages=$num", id=doc_id, title=document_title or manifest.get("source"), num=manifest["meta"].get("num_pages"))
+        s.run(
+            "MERGE (d:Document {id:$id}) "
+            "SET d.title=$title, d.num_pages=$num, d.source=$source, d.hash=$hash, d.created_at=$created_at",
+            id=doc_id,
+            title=document_title or manifest.get("source"),
+            num=manifest["meta"].get("num_pages"),
+            source=doc_source,
+            hash=doc_hash,
+            created_at=created_at,
+        )
         # pages
         for p in manifest.get("pages", []):
             s.run("MERGE (p:Page {doc:$doc, num:$num}) SET p.text=$text", doc=doc_id, num=p["page_num"], text=p.get("text",""))
@@ -288,36 +321,97 @@ def ingest_graph(driver, manifest: Dict[str,Any], chunks: List[Dict[str,Any]],
         # chunks & embeddings
         for c in tqdm(chunks, desc="Ingesting chunks"):
             emb = embeddings.get(c["id"])
-            s.run("MERGE (ch:Chunk {id:$id}) SET ch.text=$text, ch.start=$start, ch.end=$end, ch.page=$page, ch.tokens=$tokens, ch.embedding=$embedding",
-                  id=c["id"], text=c.get("text",""), start=c.get("start"), end=c.get("end"), page=c.get("page"), tokens=max(1, (c.get("end",c.get("start",0))-c.get("start",0))//4), embedding=emb)
-            # link chunk -> page
+            s.run(
+                "MERGE (ch:Chunk {id:$id}) "
+                "SET ch.text=$text, ch.start=$start, ch.end=$end, ch.page=$page, ch.tokens=$tokens, ch.embedding=$embedding, ch.doc_id=$doc",
+                id=c["id"],
+                text=c.get("text",""),
+                start=c.get("start"),
+                end=c.get("end"),
+                page=c.get("page"),
+                tokens=max(1, (c.get("end",c.get("start",0))-c.get("start",0))//4),
+                embedding=emb,
+                doc=doc_id,
+            )
             if c.get("page"):
                 s.run("MATCH (p:Page {doc:$doc, num:$page}), (ch:Chunk {id:$id}) MERGE (p)-[:HAS_CHUNK]->(ch)", doc=doc_id, page=c.get("page"), id=c["id"])
         # entities and mentions
         for chunk_id, ents in entities_map.items():
             for ent_text, ent_label in ents:
-                # normalize entity name
                 name = ent_text.strip()
                 if not name:
                     continue
-                s.run("MERGE (e:Entity {name:$name}) SET e.type=$label", name=name, label=ent_label)
-                s.run("MATCH (ch:Chunk {id:$cid}), (e:Entity {name:$name}) MERGE (ch)-[:MENTIONS]->(e)", cid=chunk_id, name=name)
+                norm = normalize_entity(name)
+                if not norm:
+                    continue
+                s.run(
+                    "MERGE (e:Entity {doc_id:$doc, norm:$norm, name:$name}) "
+                    "SET e.type=$label",
+                    doc=doc_id, norm=norm, name=name, label=ent_label
+                )
+                s.run(
+                    "MATCH (ch:Chunk {id:$cid}), (e:Entity {doc_id:$doc, norm:$norm, name:$name}) "
+                    "MERGE (ch)-[:MENTIONS]->(e)",
+                    cid=chunk_id, doc=doc_id, norm=norm, name=name
+                )
         # relations: create relation node, and connect subject->relation->object
         for chunk_id, rels in relations_map.items():
             for r in rels:
                 subj = r.get("subject")
                 pred = r.get("predicate")
                 obj = r.get("object")
-                if not (subj and pred and obj): 
+                if not (subj and pred and obj):
                     continue
-                # ensure subject and object entities exist
-                s.run("MERGE (es:Entity {name:$s})", s=subj)
-                s.run("MERGE (eo:Entity {name:$o})", o=obj)
-                # create relation node
+                s_norm = normalize_entity(subj)
+                o_norm = normalize_entity(obj)
+                if not (s_norm and o_norm):
+                    continue
+                s.run("MERGE (es:Entity {doc_id:$doc, norm:$norm, name:$name})", doc=doc_id, norm=s_norm, name=subj)
+                s.run("MERGE (eo:Entity {doc_id:$doc, norm:$norm, name:$name})", doc=doc_id, norm=o_norm, name=obj)
                 rid = f"rel_{uuid.uuid4().hex[:8]}"
-                s.run("CREATE (r:Relation {id:$rid, predicate:$pred, source_chunk:$cid})", rid=rid, pred=pred, cid=chunk_id)
-                # connect
-                s.run("MATCH (es:Entity {name:$s}),(r:Relation {id:$rid}),(eo:Entity {name:$o}) MERGE (es)-[:REL_FROM]->(r) MERGE (r)-[:REL_TO]->(eo)", s=subj, rid=rid, o=obj)
+                s.run("CREATE (r:Relation {id:$rid, predicate:$pred, source_chunk:$cid, doc_id:$doc})", rid=rid, pred=pred, cid=chunk_id, doc=doc_id)
+                s.run(
+                    "MATCH (es:Entity {doc_id:$doc, norm:$s_norm, name:$s}),(r:Relation {id:$rid}),(eo:Entity {doc_id:$doc, norm:$o_norm, name:$o}) "
+                    "MERGE (es)-[:REL_FROM]->(r) MERGE (r)-[:REL_TO]->(eo)",
+                    doc=doc_id, s_norm=s_norm, s=subj, rid=rid, o_norm=o_norm, o=obj
+                )
+        s.run(
+            "MATCH (e:Entity {doc_id:$doc}) "
+            "MATCH (o:Entity {norm:e.norm}) "
+            "WHERE o.doc_id <> $doc "
+            "MERGE (e)-[:SAME_AS]->(o)",
+            doc=doc_id
+        )
+
+        if complements:
+            for k, v in complements.items():
+                if not v:
+                    continue
+                s.run(
+                    "MATCH (d:Document {id:$from_id}) "
+                    "UNWIND $tos AS to_id "
+                    "MATCH (t:Document {id:to_id}) "
+                    "MERGE (d)-[:COMPLEMENTS]->(t)",
+                    from_id=k, tos=v
+                )
+
+        if infer_complements:
+            s.run(
+                "MATCH (d:Document {id:$doc}) "
+                "MATCH (e:Entity {doc_id:$doc}) "
+                "WITH d, collect(DISTINCT e.norm) AS norms "
+                "MATCH (od:Document) WHERE od.id <> $doc "
+                "MATCH (oe:Entity {doc_id:od.id}) "
+                "WITH d, norms, od, collect(DISTINCT oe.norm) AS onorms "
+                "WITH d, od, norms, onorms, "
+                "size([x IN norms WHERE x IN onorms]) AS overlap, "
+                "size(norms) AS n1, size(onorms) AS n2 "
+                "WITH d, od, overlap, n1, n2, "
+                "CASE WHEN n1=0 OR n2=0 THEN 0.0 ELSE (overlap * 1.0) / ((n1 + n2) * 1.0) END AS score "
+                "WHERE score >= 0.05 "
+                "MERGE (d)-[:COMPLEMENTS {score: score}]->(od)",
+                doc=doc_id
+            )
     print("Ingestion complete.")
 
 # ----------------- High-level pipeline ----------------
@@ -325,7 +419,8 @@ def pipeline(pdf_path: str, out_dir: str, neo4j_uri: str, neo4j_user: str, neo4j
              openai_key: str, embedding_model: str = "text-embedding-3-large", llm_model: str = "gpt-5",
              chunk_size: int = DEFAULT_CHUNK_CHARS, overlap: int = DEFAULT_CHUNK_OVERLAP,
              batch_size: int = DEFAULT_EMBED_BATCH, rate_per_min: int = DEFAULT_RATE_PER_MIN,
-             use_llm_relations: bool = True):
+             use_llm_relations: bool = True, document_id: str = None, document_title: str = None,
+             complements_path: str = None, infer_complements: bool = True):
     # 1) Extract
     manifest = extract_pdf_assets(pdf_path, out_dir)
 
@@ -365,7 +460,8 @@ def pipeline(pdf_path: str, out_dir: str, neo4j_uri: str, neo4j_user: str, neo4j
     print("Creating embeddings (batches)...")
     all_texts = [c["text"][:32000] for c in chunks]  # ensure OpenAI limit
     embeddings = {}
-    sleep_per_batch = 60.0 / max(1, rate_per_min) * batch_size  # crude sleep calc (conservative)
+    # one request per batch; throttle by requests/min
+    sleep_per_batch = 60.0 / max(1, rate_per_min)
     for i in tqdm(range(0, len(all_texts), batch_size), desc="Embedding batches"):
         batch_texts = all_texts[i:i+batch_size]
         batch_ids = [chunks[j]["id"] for j in range(i, min(i+batch_size, len(chunks)))]
@@ -380,7 +476,24 @@ def pipeline(pdf_path: str, out_dir: str, neo4j_uri: str, neo4j_user: str, neo4j
     # 6) Create Neo4j KG
     driver = connect_neo4j(neo4j_uri, neo4j_user, neo4j_pw)
     create_indexes(driver)
-    ingest_graph(driver, manifest, chunks, embeddings, entities_map, relations_map, document_title=os.path.basename(pdf_path))
+    doc_hash = compute_file_hash(pdf_path)
+    doc_id = document_id or f"doc_{doc_hash[:12]}"
+    doc_title = document_title or os.path.basename(pdf_path)
+    complements = None
+    if complements_path:
+        try:
+            complements = load_json(Path(complements_path))
+        except Exception:
+            complements = None
+    ingest_graph(
+        driver, manifest, chunks, embeddings, entities_map, relations_map,
+        document_title=doc_title,
+        document_id=doc_id,
+        document_hash=doc_hash,
+        document_source=os.path.basename(pdf_path),
+        complements=complements,
+        infer_complements=infer_complements,
+    )
     driver.close()
 
     # 7) Save backups
@@ -407,6 +520,10 @@ def parse_args():
     p.add_argument("--batch-size", type=int, default=DEFAULT_EMBED_BATCH)
     p.add_argument("--rate", type=int, default=DEFAULT_RATE_PER_MIN, help="embedding API requests per minute")
     p.add_argument("--no-llm-relations", dest="no_llm_relations", action="store_true", help="disable LLM relation extraction")
+    p.add_argument("--doc-id", default=None, help="stable document id (default: derived from PDF hash)")
+    p.add_argument("--doc-title", default=None, help="document title override")
+    p.add_argument("--complements", default=None, help="JSON mapping of complementary docs (by id)")
+    p.add_argument("--no-infer-complements", dest="no_infer_complements", action="store_true", help="disable automatic complementary inference")
     return p.parse_args()
 
 if __name__ == "__main__":
@@ -424,5 +541,9 @@ if __name__ == "__main__":
         overlap=args.overlap,
         batch_size=args.batch_size,
         rate_per_min=args.rate,
-        use_llm_relations=(not args.no_llm_relations)
+        use_llm_relations=(not args.no_llm_relations),
+        document_id=args.doc_id,
+        document_title=args.doc_title,
+        complements_path=args.complements,
+        infer_complements=(not args.no_infer_complements),
     )

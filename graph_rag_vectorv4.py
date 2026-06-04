@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Enhanced GraphRAG v4 — GPT-5 compatible, entity-aware querying, and stable interactive loop.
+Enhanced GraphRAG v4 - GPT-5 compatible, entity-aware querying, and stable interactive loop.
 """
+#updated on Date ------2026-02-04 13:33
 
 import os, json, argparse
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from openai import OpenAI
 from neo4j import GraphDatabase
 import numpy as np
@@ -69,6 +70,30 @@ def get_schema_info(driver) -> Dict[str, Any]:
             if label:
                 info["labels"].add(label)
     return info
+
+def fetch_doc_fingerprints(driver) -> Dict[str, Dict[str, str]]:
+    q = "MATCH (d:Document) RETURN d.id AS id, d.hash AS hash, d.title AS title, d.source AS source"
+    out: Dict[str, Dict[str, str]] = {}
+    with driver.session() as session:
+        for rec in session.run(q):
+            doc_id = rec.get("id")
+            if not doc_id:
+                continue
+            out[doc_id] = {
+                "hash": rec.get("hash") or "",
+                "title": rec.get("title") or "",
+                "source": rec.get("source") or "",
+            }
+    return out
+
+def fetch_complements(driver, doc_id: str) -> List[str]:
+    q = "MATCH (d:Document {id:$id})-[:COMPLEMENTS]->(c:Document) RETURN c.id AS id"
+    ids: List[str] = []
+    with driver.session() as session:
+        for rec in session.run(q, id=doc_id):
+            if rec.get("id"):
+                ids.append(rec.get("id"))
+    return ids
 
 
 RELATED_ASSETS_QUERY = """
@@ -159,7 +184,8 @@ def build_context_prompt(question, top_chunks, related_assets, allow_external: b
         entities = ", ".join(c.get("entities", []))
         if len(snippet) > 1200:
             snippet = snippet[:1200] + " ..."
-        lines.append(f"[chunk {i} | id={c['id']} | entities={entities}] {snippet}")
+        doc_tag = c.get("doc_id") or ""
+        lines.append(f"[chunk {i} | id={c['id']} | doc={doc_tag} | entities={entities}] {snippet}")
 
     for t in related_assets.get("tables", []):
         lines.append(f"[table id={t['id']} | page={t.get('page')}] CSV path: {t.get('csv', '')}")
@@ -175,7 +201,7 @@ def build_context_prompt(question, top_chunks, related_assets, allow_external: b
     if allow_external:
         guidelines = (
             "Use the CONTEXT first. If the context is insufficient, you may add concise, relevant details "
-            "from your own knowledge. Do not split the response into sections—produce one integrated answer."
+            "from your own knowledge. Do not split the response into sections-produce one integrated answer."
         )
     else:
         guidelines = (
@@ -216,6 +242,8 @@ class GraphRAGEngine:
         self.schema_info: Dict[str, Any] = {}
         self.clean_chunks: List[Dict[str, Any]] = []
         self.cand_embs: Optional[np.ndarray] = None
+        self.doc_fingerprints: Dict[str, Dict[str, str]] = {}
+        self.doc_index: Dict[str, List[int]] = {}
         self.cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "embeddings_cache.npz")
         self._load_context()
 
@@ -230,6 +258,10 @@ class GraphRAGEngine:
                     "relationships": set(schema_json.get("relationships", [])),
                     "labels": set(schema_json.get("labels", [])),
                 }
+                cached_docs = data.get("docs")
+                if cached_docs is not None:
+                    self.doc_fingerprints = cached_docs.item()
+                    self._build_doc_index()
                 return
             except Exception:
                 pass
@@ -258,6 +290,7 @@ class GraphRAGEngine:
         cand_embs = np.vstack(clean_embs)
         cand_embs /= np.maximum(np.linalg.norm(cand_embs, axis=1, keepdims=True), 1e-8)
         schema_info = get_schema_info(self.driver)
+        self.doc_fingerprints = fetch_doc_fingerprints(self.driver)
         self.cand_embs = cand_embs
         self.clean_chunks = clean_chunks
         self.schema_info = schema_info
@@ -267,9 +300,19 @@ class GraphRAGEngine:
                 embeddings=self.cand_embs,
                 chunks=np.array(self.clean_chunks, dtype=object),
                 schema={"relationships": list(schema_info["relationships"]), "labels": list(schema_info["labels"])},
+                docs=self.doc_fingerprints,
             )
         except Exception:
             pass
+        self._build_doc_index()
+
+    def _build_doc_index(self):
+        self.doc_index = {}
+        for idx, ch in enumerate(self.clean_chunks):
+            doc_id = ch.get("doc_id") or ""
+            if not doc_id:
+                continue
+            self.doc_index.setdefault(doc_id, []).append(idx)
 
     def _filter_indices_for_query(self, question: str) -> List[int]:
         """
@@ -324,32 +367,91 @@ class GraphRAGEngine:
                 rest.append(idx)
         return prioritized + rest
 
-    def prepare_prompt(self, question: str, allow_external: bool = False) -> str:
+    def _infer_target_doc(self, question: str) -> Tuple[str, str]:
+        """Infer a target document id from question. Returns (doc_id, cleaned_question)."""
         q = question.strip()
+        q_lower = q.lower()
+        if q_lower.startswith("doc:"):
+            parts = q.split(None, 1)
+            doc_id = parts[0][4:]
+            rest = parts[1] if len(parts) > 1 else ""
+            return doc_id, rest.strip()
+
+        best_id = ""
+        best_len = 0
+        for doc_id, meta in self.doc_fingerprints.items():
+            for cand in [meta.get("title", ""), meta.get("source", "")]:
+                if not cand:
+                    continue
+                cand_lower = cand.lower()
+                if cand_lower in q_lower and len(cand_lower) > best_len:
+                    best_id = doc_id
+                    best_len = len(cand_lower)
+        return best_id, q
+
+    def _get_doc_candidates(self, doc_id: str) -> List[int]:
+        if not doc_id:
+            return []
+        return self.doc_index.get(doc_id, [])
+
+    def prepare_prompt(self, question: str, allow_external: bool = False) -> Tuple[str, Dict[str, Any]]:
+        q = question.strip()
+        target_doc, q = self._infer_target_doc(q)
         qv = np.array(get_query_embedding(self.openai_key, self.embed_model, q), dtype=np.float32)
         qv /= max(np.linalg.norm(qv), 1e-8)
-        candidate_indices = self._filter_indices_for_query(q)
-        if not candidate_indices:
-            # No scoped matches found; allow full set to avoid empty retrieval.
-            candidate_indices = list(range(len(self.clean_chunks)))
-        candidate_indices = self._keyword_boost_indices(q, candidate_indices)
         sims = (self.cand_embs @ qv).astype(float)
-        # keep only filtered candidates for ranking
+
+        candidate_indices = self._get_doc_candidates(target_doc) if target_doc else []
+        if candidate_indices:
+            candidate_indices = self._keyword_boost_indices(q, candidate_indices)
+        if not candidate_indices:
+            candidate_indices = self._filter_indices_for_query(q)
+            if candidate_indices:
+                candidate_indices = self._keyword_boost_indices(q, candidate_indices)
+        if not candidate_indices:
+            candidate_indices = list(range(len(self.clean_chunks)))
+
         filtered_pairs = [(i, sims[i]) for i in candidate_indices]
         filtered_pairs.sort(key=lambda x: -x[1])
         topk_idx = [i for i, _ in filtered_pairs[:self.top_k]]
         top_chunks = [self.clean_chunks[i] | {"score": float(sims[i])} for i in topk_idx]
+
+        min_score = float(os.getenv("RAG_MIN_SCORE", "0.2"))
+        min_top = int(os.getenv("RAG_MIN_TOPK", "3"))
+        if target_doc and (len(top_chunks) < min_top or (top_chunks and top_chunks[0]["score"] < min_score)):
+            comp_docs = fetch_complements(self.driver, target_doc)
+            comp_indices = []
+            for doc_id in comp_docs:
+                comp_indices.extend(self._get_doc_candidates(doc_id))
+            if comp_indices:
+                comp_pairs = [(i, sims[i]) for i in comp_indices]
+                comp_pairs.sort(key=lambda x: -x[1])
+                comp_top = [self.clean_chunks[i] | {"score": float(sims[i])} for i, _ in comp_pairs[:self.top_k]]
+                top_chunks = top_chunks + comp_top
+                top_chunks = sorted(top_chunks, key=lambda c: -c["score"])[:self.top_k]
+
         related = fetch_related_assets(self.driver, top_chunks, self.schema_info)
-        return build_context_prompt(q, top_chunks, related, allow_external=allow_external)
+        prompt = build_context_prompt(q, top_chunks, related, allow_external=allow_external)
+        meta = {
+            "target_doc": target_doc,
+            "top_score": top_chunks[0]["score"] if top_chunks else 0.0,
+            "top_chunks": top_chunks,
+        }
+        return prompt, meta
 
     def answer(self, question: str, mode: str = "retrieval") -> str:
         if not question.strip():
             return "Please enter a question."
         mode = (mode or "retrieval").lower()
-        if mode not in ("retrieval", "hybrid"):
+        if mode not in ("retrieval", "hybrid", "auto"):
             mode = "retrieval"
         allow_external = mode == "hybrid"
-        prompt = self.prepare_prompt(question, allow_external=allow_external)
+        prompt, meta = self.prepare_prompt(question, allow_external=allow_external)
+        if mode == "auto":
+            min_score = float(os.getenv("RAG_MIN_SCORE", "0.2"))
+            if meta.get("top_score", 0.0) < min_score:
+                allow_external = True
+                prompt, meta = self.prepare_prompt(question, allow_external=True)
         if allow_external:
             system_prompt = (
                 "You are a factual assistant. Blend retrieved context with your own knowledge when needed, "
@@ -382,7 +484,7 @@ def main(args):
         neo4j_uri=args.neo4j_uri,
         neo4j_user=args.neo4j_user,
         neo4j_pw=args.neo4j_pw,
-        openai_key=args.openai_key or os.environ.get("OPENAI_API_KEY", ""),
+        openai_key=args.openai_key or os.environ.get("OPENAI_KEY", "") or os.environ.get("OPENAI_API_KEY", ""),
         embed_model=args.openai_embedding_model,
         chat_model=args.openai_model,
         limit=args.limit,

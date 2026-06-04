@@ -1,4 +1,4 @@
-# GraphRAG Frontend (Optimized)
+ GraphRAG Frontend (Optimized)
 
 Lightweight Flask UI plus GraphRAG engine for querying a Neo4j knowledge graph with OpenAI models. Includes a PDF→KG builder to ingest specs (text, figures, tables) and create embeddings.
 

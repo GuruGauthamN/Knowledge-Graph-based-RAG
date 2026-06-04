@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('templates', 'templates'), ('static', 'static'), ('.env', '.'), ('graph_rag_vectorv4.py', '.')]
+datas = [('templates', 'templates'), ('static', 'static'), ('.env', '.'), ('graph_rag_vectorv4.py', '.'), ('GraphRAG.spec', '.')]
 binaries = []
 hiddenimports = ['dotenv.main']
 tmp_ret = collect_all('openai')

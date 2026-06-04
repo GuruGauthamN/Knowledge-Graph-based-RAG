@@ -16,7 +16,7 @@ load_dotenv(ENV_PATH)
 NEO4J_URI = os.getenv("NEO4J_URI", "")
 NEO4J_USER = os.getenv("NEO4J_USER", "")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
-OPENAI_KEY = os.getenv("OPENAI_KEY", "")
+OPENAI_KEY = os.getenv("OPENAI_KEY", "") or os.getenv("OPENAI_API_KEY", "")
 OPENAI_EMBED_MODEL = os.getenv("OPENAI_EMBED_MODEL", "text-embedding-3-large")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1")
 
